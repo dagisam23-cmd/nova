@@ -102,7 +102,7 @@ dialog{border:0;padding:0;margin:0;width:100%;max-width:none;height:100dvh;max-h
 <label>Access token<input id="s-hatoken" type="password" autocomplete="off" spellcheck="false"></label>
 <p><button type="button" class="txt" id="hacheck">Check smart home</button> <span id="hamsg" role="status"></span></p>
 <h3>Conversation</h3><button class="txt" id="clear">Clear conversation</button>
-<p style="margin-top:28px">Nova 9.2, developed by Samson T</p><button type="button" class="txt" id="upd">Get latest version</button>
+<p style="margin-top:28px">Nova 9.3, developed by Samson T</p><button type="button" class="txt" id="wipe">Remove saved keys</button> <button type="button" class="txt" id="upd">Get latest version</button>
 </div></dialog>
 <script>
 "use strict";
@@ -335,27 +335,56 @@ const lean=h=>h.map(c=>c.parts.some(bulky)?{...c,parts:c.parts.map(p=>fat(p)?{fu
 const STEPS={search_library:"Searching your manuals",read_pages:"Reading your manual",web_search:"Searching the web",get_weather:"Checking the weather",create_file:"Writing your file",hologram:"Building the model",home_control:"Contacting your home",home_devices:"Contacting your home",read_calendar:"Checking your calendar"};
 const runTool=async(name,a,src,signal)=>{const f={name};if(STEPS[name])work(STEPS[name]);try{return await runTool1(f,a,src,signal)}finally{work(/library|pages/.test(name)?"Preparing the answer from your manual":"Thinking")}};
 const runTool1=async(f,a,src,signal)=>{return f.name==="get_weather"?await weather(a.city,signal):f.name==="web_search"?await search(a.query,src,signal,a.kind):f.name==="remember"?remember(a.fact):f.name==="forget"?forget(a.fact):await doAct(f.name,a,src,signal)};
+/* streaming, with a second model started if the first is slow; the first to answer wins */
+async function streamGem(body,signal,model,onText){
+  count("g");const r=await fetch(API+"models/"+model+":streamGenerateContent?alt=sse",{method:"POST",signal,headers:{"Content-Type":"application/json","x-goog-api-key":S.key},body:JSON.stringify(body)});
+  if(!r.ok){const j=await r.json().catch(()=>({})),e=new Error((j.error||j[0]?.error)?.message||"HTTP "+r.status);e.code=r.status;throw e}
+  const parts=[];let text="",grounding;
+  const take=j=>{const c=j.candidates?.[0];if(c?.groundingMetadata)grounding=c.groundingMetadata;for(const p of c?.content?.parts||[]){const l=parts[parts.length-1];
+      if(p.text&&!p.thought){text+=p.text;if(l&&l.text!==undefined&&!l.thought&&!l.thoughtSignature&&!p.thoughtSignature){l.text+=p.text;continue}}
+      if(Object.keys(p).length)parts.push({...p})}onText(text)};
+  if(!/event-stream/.test(r.headers.get("content-type")||"")||!r.body)take(await r.json());
+  else{const d=r.body.getReader(),u=new TextDecoder();let buf="";for(;;){const{done,value}=await d.read();buf+=done?"\n\n":u.decode(value,{stream:true}).replace(/\r/g,"");let k;while((k=buf.indexOf("\n\n"))>=0){const ev=buf.slice(0,k).split("\n").filter(l=>l.startsWith("data:")).map(l=>l.slice(5)).join("");buf=buf.slice(k+2);if(ev.trim()){const j=JSON.parse(ev);if(j.error){const e=new Error(j.error.message);e.code=j.error.code;throw e}take(j)}}if(done)break}}
+  return{candidates:[{content:{role:"model",parts},groundingMetadata:grounding}]}}
+function gemLive(body,signal,onText,patience,limit){return new Promise((ok,no)=>{
+  const all=backups(),free=all.filter(m=>!(resting.get(m)>Date.now())),list=free.length?free:all.slice(0,1),acs=[];let n=0,live=0,win=null,err,over=false,timer;
+  const finish=(f,v)=>{if(over)return;over=true;clearTimeout(timer);signal?.removeEventListener("abort",stop);acs.forEach(a=>a!==win&&a.abort());f(v)};
+  const stop=()=>{win=null;finish(no,new DOMException("","AbortError"))};
+  const next=()=>{if(over||win||n>=list.length)return;const m=list[n++],ac=new AbortController();acs.push(ac);live++;let idle;const poke=ms=>{clearTimeout(idle);idle=setTimeout(()=>{ac.late=1;ac.abort()},ms)};poke(limit);
+    clearTimeout(timer);timer=setTimeout(()=>{if(!win&&n<list.length){work("Google is slow, trying a second model");next()}},patience);
+    streamGem(body,ac.signal,m,t=>{if(over||win&&win!==ac)return;if(!win){win=ac;usedModel=m;clearTimeout(timer);acs.forEach(a=>a!==ac&&a.abort())}poke(30000);onText(t)}).then(j=>{clearTimeout(idle);if(!win||win===ac){win=ac;usedModel=m;finish(ok,j)}},x=>{
+      clearTimeout(idle);live--;if(over||win&&win!==ac)return;const e=ac.late?LATE():x;err=e;if(win===ac){win=null;onText("")}
+      if(!(e.code===429||e.code===404||e.code>=500))return finish(no,e);
+      if(e.code===429)resting.set(m,Date.now()+60000);else if(e.late)resting.set(m,Date.now()+120000);
+      if(n<list.length)next();else if(!live)finish(no,err)})};
+  if(signal?.aborted)return stop();signal?.addEventListener("abort",stop);next()})}
+/* the answer appears while it is being written */
+function liveText(t){let e=$("live");if(!t){e?.remove();return}if(!e){e=document.createElement("div");e.id="live";e.className="nova";$("log").append(e);work("Answering")}e.innerHTML=md(t);const L=$("log");L.scrollTop=L.scrollHeight}
+const easy=t=>t.length<70&&!/sop|afm|aom|qrh|manual|explain|research|why|how|compar|calculat|procedure|limit|quiz|exam|teach|slide|write|plan|study|brief|ማብራ|አብራራ/i.test(t);
+const slim=h=>h.map(c=>c.parts.some(fat)?{...c,parts:c.parts.map(p=>fat(p)?{functionResponse:{...p.functionResponse,response:{note:"Removed to save time. Use the tool again if you need it."}}}:p)}:c);
 let think=true;
 async function brain(text,src,signal,img){
-  const h=[...(img||JSON.stringify(hist).length>90000?lean(hist):hist),{role:"user",parts:[{text},...(img?[img]:[])]}];
+  const quick=easy(text)&&!img,h=[...(img?lean(hist):slim(quick?commitCut(hist,16):hist)),{role:"user",parts:[{text},...(img?[img]:[])]}];
   for(let i=0;i<(phone?20:12);i++){
     if(signal.aborted)throw new DOMException("","AbortError");
     const req={systemInstruction:{parts:[{text:sys()}]},contents:h,tools:TOOLS};let j;
-    try{j=await gemAny({...req,...(think&&{generationConfig:{thinkingConfig:{thinkingLevel:S.saver?"low":S.think==="high"&&h.some(c=>c.parts.some(p=>/library|read_pages/.test(p.functionResponse?.name)))?"medium":S.think}}})},signal)}
-    catch(e){if(!think||e.code!==400||!/think/i.test(e.message))throw e;think=false;j=await gemAny(req,signal)}
+    const deep=S.think==="high"&&!S.saver&&!quick,go=b=>gemLive(b,signal,liveText,deep?20000:quick?5000:9000,deep?90000:45000);
+    try{j=await go({...req,...(think&&{generationConfig:{thinkingConfig:{thinkingLevel:S.saver||quick?"low":S.think==="high"&&h.some(c=>c.parts.some(p=>/library|read_pages/.test(p.functionResponse?.name)))?"medium":S.think}}})})}
+    catch(e){if(!think||e.code!==400||!/think/i.test(e.message))throw e;think=false;j=await go(req)}
     const c=j.candidates?.[0]?.content;if(!c?.parts)throw new Error("Gemini gave no answer. Try saying it another way.");
     h.push(c);const calls=c.parts.filter(p=>p.functionCall);
     if(!calls.length){const t=textOf(c);if(!t)throw new Error("Gemini gave an empty answer. Try again.");
       commit(h);return t}
     if(calls.some(p=>p.functionCall.name==="look"))return{look:1};
-    const parts=[];
+    liveText("");const parts=[];
     for(const{functionCall:f}of calls){let r;const a=f.args||{};
       try{r=await runTool(f.name,a,src,signal)}
       catch(e){if(e.name==="AbortError")throw e;r={error:"Failed: "+e.message}}
       parts.push({functionResponse:{...(f.id&&{id:f.id}),name:f.name,response:r}})}
     h.push({role:"user",parts})}
   throw new Error("That took too many steps. Try a simpler question.")}
-function commit(h){let k=Math.max(0,h.length-40);while(k<h.length&&!(h[k].role==="user"&&h[k].parts[0].text))k++;hist=h.slice(k);save("hist",lean(hist))}
+function commitCut(h,n){let k=Math.max(0,h.length-n);while(k<h.length&&!(h[k].role==="user"&&h[k].parts[0].text))k++;return h.slice(k)}
+function commit(h){hist=commitCut(h,40);save("hist",lean(hist))}
 /* the second AI: used only when Gemini has no quota left, or no Gemini key is set */
 async function backup(text,src,signal,img){
   if(img?.inlineData?.mimeType==="application/pdf")throw new Error("The backup AI can't read attached PDFs. Add the file to the Library instead, then ask again.");
@@ -377,9 +406,9 @@ async function backup(text,src,signal,img){
       msgs.push({role:"tool",tool_call_id:c.id,content:JSON.stringify(r).slice(0,24000)})}}
   throw new Error("That took too many steps. Try a simpler question.")}
 async function think2(text,src,signal,img){
-  if(!S.key)return backup(text,src,signal,img);
+  if(!S.key){work("Using the backup AI");src.via=1;return backup(text,src,signal,img)}
   try{return await brain(text,src,signal,img)}
-  catch(e){if(!(e.code===429||e.code>=500)||!S.key2)throw e;src.length=0;work("Using the backup AI");const a=await backup(text,src,signal,img);src.via=1;return a}}
+  catch(e){if(!(e.code===429||e.code>=500)||!S.key2)throw e;src.length=0;liveText("");work("Using the backup AI");const a=await backup(text,src,signal,img);src.via=1;return a}}
 async function basic(t,src,signal){let m;const c=command(t,src);if(c)return c;
   if(/weather|forecast/i.test(t)){const w=await weather((t.match(/\b(?:in|for|at)\s+(.+?)[?.!]*$/i)||[])[1],signal);
     return w.error||`${w.place}: ${Math.round(w.now.temp_c)}°C and ${w.now.sky}. Today's high is ${Math.round(w.days[0].high_c)}°C, with a ${w.days[0].rain_chance_pct??0}% chance of rain.`}
@@ -402,7 +431,8 @@ function attach(p){pend=p;$("att").hidden=!p;if(p){const m=$("att").firstElement
 async function ask(text,again){
   text=text.trim();if(!again&&state==="thinking"&&log.length&&log[log.length-1].r==="me"&&log[log.length-1].t===text)return;if(!text&&pend)text=pend.name?"Summarize this file: "+pend.name:"What is in this photo?";if(!text)return;halt();const id=++turn;abort=new AbortController();
   const p=pend;attach(null);if(again&&p){log[log.length-1].i=p.thumb;save("log",log);render()}else add("me",text,0,p?.thumb);set("thinking");const src=[];
-  try{const a=S.key||S.key2?await think2(text,src,abort.signal,p?.part):p?"I need a Gemini key to read photos and files. Add one in Settings.":await basic(text,src,abort.signal);
+  try{const hi=!p&&/^(hello|hi|hey|selam|salam|good (morning|afternoon|evening))[ ,]*(nova)?[!.?\s]*$/i.test(text)?`Hello${S.name?" "+S.name:""}! What shall we work on?`:!p&&/^(ሰላም|ጤና ይስጥልኝ)[ ፣,]*(ኖቫ)?[!።?\s]*$/.test(text)?"ሰላም! ዛሬ ምን እንስራ?":"";
+    const a=hi||(S.key||S.key2)&&!hi?hi||await think2(text,src,abort.signal,p?.part):p?"I need a Gemini key to read photos and files. Add one in Settings.":await basic(text,src,abort.signal);
     if(id!==turn)return;if(a.look){set("idle");openEye(text);return}
     add("nova",a,src,0,src.via);S.voice?speak(a):done()}
   catch(e){if(id!==turn)return;if(p)attach(p);add("err",explain(e));set("idle")}}
@@ -714,7 +744,7 @@ $("log").addEventListener("click",async e=>{const b=e.target.closest("[data-do]"
 
 /* ---------- voice ---------- */
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,sid=0;
-function halt(){stopEar();turn++;sid++;abort?.abort();if(rec){const r=rec;rec=null;r.abort()}quiet();if(N)N.stopListening();set("idle")}
+function halt(){stopEar();liveText("");turn++;sid++;abort?.abort();if(rec){const r=rec;rec=null;r.abort()}quiet();if(N)N.stopListening();set("idle")}
 function done(){set("idle");if(S.hands&&!$("dlg").open)setTimeout(()=>{if(state==="idle"&&!document.hidden)listen()},350)}
 const VERR={lang:"This device can't listen in that language. Set How Nova listens to Google AI",mic:"Nova can't use the microphone. Allow it for this app, then tap again.",none:"I didn't hear anything. Tap to try again",net:"Voice needs internet. Check your connection",other:"Voice didn't work. Tap to try again, or type"};
 /* listening through Google AI: records until the user stops talking, then transcribes */
@@ -817,7 +847,9 @@ function drawTasks(){$("tasks").innerHTML=tasks.length?tasks.map((m,i)=>`<div cl
 function drawMem(){$("mems").innerHTML=mem.length?mem.map((m,i)=>`<div class="row mem"><span>${esc(m)}</span><button class="txt" data-i="${i}">Forget</button></div>`).join(""):"<p>Nothing yet. Say “remember that” and a fact.</p>";
   $("mems").querySelectorAll("button").forEach(b=>b.onclick=()=>{mem.splice(+b.dataset.i,1);save("mem",mem);drawMem()})}
 function openSet(){halt();for(const k of["key","name","city","lang","rate","haurl","hatoken","think","style","key2","ear"])$("s-"+k).value=S[k];fillVoices();$("samplemsg").textContent="";$("s-lang").innerHTML=Object.entries(LG).map(([k,v])=>`<option value="${k}">${v[0]}</option>`).join("");$("s-lang").value=S.lang;$("s-voice").checked=S.voice;$("s-hands").checked=S.hands;$("s-saver").checked=S.saver;$("check2msg").textContent=$("netmsg").textContent="";drawUse();$("checkmsg").textContent="";fillModels();drawMem();drawTasks();$("hamsg").textContent="";drawCtl();$("dlg").showModal()}
-function keep(){for(const k of["key","name","city","lang","model","vid","rate","haurl","hatoken","think","style","key2","ear"])S[k]=$("s-"+k).value.trim();S.voice=$("s-voice").checked;S.hands=$("s-hands").checked;S.saver=$("s-saver").checked;save("set",S)}
+const SECRET=["key","key2","hatoken"];
+window.addEventListener("storage",e=>{if(e.key==="nova.set"&&e.newValue)try{const v=JSON.parse(e.newValue);for(const k of Object.keys(S))if(v[k]!==undefined&&!(SECRET.includes(k)&&!v[k]))S[k]=v[k]}catch{}});
+function keep(){for(const k of SECRET)if(!$("s-"+k).value.trim()&&S[k])$("s-"+k).value=S[k];for(const k of["key","name","city","lang","model","vid","rate","haurl","hatoken","think","style","key2","ear"])S[k]=$("s-"+k).value.trim();S.voice=$("s-voice").checked;S.hands=$("s-hands").checked;S.saver=$("s-saver").checked;save("set",S)}
 $("open").onclick=openSet;$("close").onclick=()=>$("dlg").close();$("dlg").onclose=()=>{halt();keep();render()};$("dlg").onchange=e=>{keep();if(e.target.id==="s-lang")fillVoices()};
 $("check").onclick=async()=>{keep();const o=$("checkmsg");if(!S.key){o.textContent="Paste a key first.";return}o.textContent="Checking…";
   try{const j=await getJSON(API+"models?pageSize=1000",{headers:{"x-goog-api-key":S.key}});
@@ -835,6 +867,7 @@ $("net").onclick=async()=>{keep();const o=$("netmsg");if(!S.key){o.textContent="
 const fresh=()=>location.replace(location.pathname+"?v="+Date.now());$("newer").onclick=fresh;
 async function newer(){if(N||document.hidden)return;try{const r=await fetch(location.pathname+"?c="+Date.now(),{method:"HEAD",cache:"no-store"}),m=Date.parse(r.headers.get("last-modified"));if(r.ok&&m&&m-Date.parse(document.lastModified)>6e4&&Date.now()-Date.parse(document.lastModified)>6e4)$("newer").hidden=false}catch{}}
 setTimeout(newer,3000);setInterval(newer,6e5);document.addEventListener("visibilitychange",newer);
+$("wipe").onclick=e=>{const b=e.target;if(!b.dataset.sure){b.dataset.sure=1;b.textContent="Tap again to remove all keys";return}for(const k of SECRET){S[k]="";$("s-"+k).value=""}save("set",S);delete b.dataset.sure;b.textContent="Keys removed"};
 $("upd").hidden=!!N;$("upd").onclick=()=>{keep();location.replace(location.pathname+"?v="+Date.now())};
 $("clear").onclick=()=>{attach(null);hist=[];log=[];save("hist",hist);save("log",log);$("dlg").close()};
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&$("dlg").open)drawCtl();if(document.hidden){if(state==="listening")halt();if(cam)closeEye()}});
