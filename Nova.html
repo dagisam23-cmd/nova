@@ -52,6 +52,10 @@ dialog{border:0;padding:0;margin:0;width:100%;max-width:none;height:100dvh;max-h
 <label>Your city, for weather<input id="s-city" autocomplete="off"></label>
 <label>Language you speak<select id="s-lang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="en-IN">English (India)</option><option value="am-ET">አማርኛ (Amharic)</option></select></label>
 <label class="ck"><input type="checkbox" id="s-voice">Read answers aloud</label>
+<label>Nova's voice<select id="s-vid"></select></label>
+<label>Speaking speed<select id="s-rate"><option value="0.85">Slower</option><option value="1">Normal</option><option value="1.15">Faster</option></select></label>
+<p>Natural voices need your Gemini key and use its quota. If one is not available, Nova uses the device voice.</p>
+<button type="button" class="txt" id="sample">Play sample</button> <span id="samplemsg" role="status"></span>
 <label class="ck"><input type="checkbox" id="s-hands">Keep listening after each answer</label>
 <h3>What Nova remembers</h3><div id="mems"></div>
 <h3>Conversation</h3><button class="txt" id="clear">Clear conversation</button>
@@ -61,7 +65,7 @@ dialog{border:0;padding:0;margin:0;width:100%;max-width:none;height:100dvh;max-h
 const $=i=>document.getElementById(i),N=window.NovaNative;
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem("nova."+k))??d}catch{return d}};
 const save=(k,v)=>{try{localStorage.setItem("nova."+k,JSON.stringify(v))}catch{}};
-const S=Object.assign({key:"",model:"gemini-3.5-flash-lite",name:"",city:"",lang:"en-US",voice:true,hands:false},load("set",{}));
+const S=Object.assign({key:"",model:"gemini-3.5-flash-lite",name:"",city:"",lang:"en-US",voice:true,hands:false,vid:"g:Sulafat",rate:"1"},load("set",{}));
 let models=load("models",["gemini-3.5-flash-lite","gemini-3.8-flash"]),mem=load("mem",[]),hist=load("hist",[]),log=load("log",[]);
 let state="idle",turn=0,abort=null;
 const API="https://generativelanguage.googleapis.com/v1beta/";
@@ -86,7 +90,7 @@ function render(){
     L.innerHTML=`<div id="hello"><h2>${S.name?"Hello, "+esc(S.name):"Hello, I'm Nova"}</h2>`+(S.key?"Ask me anything, or try one of these.":
     `${N?.act?"Weather, alarms, apps and memory":"Weather and memory"} work now. For full conversation, add a Gemini key.<button id="needkey">Add Gemini key</button>`)+
     ["What's the weather in "+(S.city||"Addis Ababa")+"?",N?.act?"Set an alarm for 6:30 am":"Remember that I study in the evening",N?.act?"Open YouTube":"Search for the history of the Dash 8 Q400"].map(x=>`<button class="try">${esc(x)}</button>`).join("")+"</div>";
-    L.querySelectorAll(".try").forEach(b=>b.onclick=()=>ask(b.textContent));
+    L.querySelectorAll(".try").forEach(b=>b.onclick=()=>{unlock();ask(b.textContent)});
     if($("needkey"))$("needkey").onclick=openSet;return}
   L.innerHTML=log.map(m=>m.r==="me"?`<div class="me">${esc(m.t)}</div>`:`<div class="nova ${m.r==="err"?"err":""}">${md(m.t)}${links(m.s,1)+links(m.s,0)}</div>`).join("");
   L.scrollTop=L.scrollHeight}
@@ -233,7 +237,7 @@ async function ask(text){
 
 /* ---------- voice ---------- */
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,sid=0;
-function halt(){turn++;sid++;abort?.abort();if(rec){const r=rec;rec=null;r.abort()}if(N){N.stopListening();N.stopSpeaking()}else window.speechSynthesis?.cancel();set("idle")}
+function halt(){turn++;sid++;abort?.abort();if(rec){const r=rec;rec=null;r.abort()}quiet();if(N)N.stopListening();set("idle")}
 function done(){set("idle");if(S.hands&&!$("dlg").open)setTimeout(()=>{if(state==="idle"&&!document.hidden)listen()},350)}
 const VERR={mic:"Nova can't use the microphone. Allow it for this app, then tap again.",none:"I didn't hear anything. Tap to try again",net:"Voice needs internet. Check your connection",other:"Voice didn't work. Tap to try again, or type"};
 function listen(){
@@ -250,25 +254,65 @@ window.novaEvent=(type,d)=>{
   else if(type==="voiceerror"&&state==="listening")set("idle",VERR[d]||VERR.other);
   else if(type==="spoken"&&state==="speaking"&&d===String(sid))done();
   else if(type==="novoice"&&state==="speaking")set("idle","This phone has no voice for that language")};
-function speak(t){
-  t=t.replace(/```[\s\S]*?```/g," The code is on screen. ").replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/https?:\S+/g,"").replace(/[*_`#]/g,"").slice(0,3500);
-  const lang=/[\u1200-\u137f]/.test(t)?"am-ET":S.lang==="am-ET"?"en-US":S.lang,id=++sid;
-  if(N){set("speaking");N.speak(t,lang,String(id));return}
-  if(!window.speechSynthesis){done();return}
-  set("speaking");const q=t.match(/[^.!?\n።]+[.!?\n።]*/g)?.filter(x=>x.trim())||[];
-  const next=()=>{if(id!==sid)return;const s=q.shift();if(!s)return done();const u=new SpeechSynthesisUtterance(s);u.lang=lang;
+/* natural voices from Gemini; the device voice is the fallback */
+const NAT={Female:["Sulafat, warm","Vindemiatrix, gentle","Achernar, soft","Aoede, breezy","Leda, youthful","Kore, firm"],Male:["Charon, informative","Puck, upbeat","Achird, friendly","Algieba, smooth","Iapetus, clear","Algenib, gravelly"]};
+let actx=null,node=null,tts=null,vnote="";
+function unlock(){try{actx??=new(window.AudioContext||window.webkitAudioContext)();if(actx.state!=="running")actx.resume()}catch{}}
+function quiet(){tts?.abort();tts=null;if(node){node.onended=null;try{node.stop()}catch{}node=null}if(N)N.stopSpeaking();else window.speechSynthesis?.cancel()}
+async function synth(text,signal){
+  const go=vc=>getJSON(API+"models/gemini-3.8-flash-lite-tts:generateContent",{method:"POST",signal,headers:{"Content-Type":"application/json","x-goog-api-key":S.key},body:JSON.stringify({contents:[{role:"user",parts:[{text,...(S.rate!=="1"&&{speech_metadata:{style:S.rate<1?"slow, relaxed pace":"slightly fast, lively pace"}})}]}],generationConfig:{responseModalities:["AUDIO"],speechConfig:{voiceConfig:vc}}})});
+  const v=S.vid.slice(2);let j;
+  try{j=await go({voice:v})}catch(e){if(e.code!==400||/API key/i.test(e.message))throw e;j=await go({prebuiltVoiceConfig:{voiceName:v}})}
+  const d=j.candidates?.[0]?.content?.parts?.find(p=>p.inlineData)?.inlineData;if(!d)throw new Error("No audio came back");
+  const b=Uint8Array.from(atob(d.data),c=>c.charCodeAt(0));
+  if(b[0]===82&&b[1]===73&&b[2]===70)return actx.decodeAudioData(b.buffer);
+  const n=b.length>>1,dv=new DataView(b.buffer),a=actx.createBuffer(1,n,+(d.mimeType?.match(/rate=(\d+)/)||[])[1]||24000),ch=a.getChannelData(0);
+  for(let i=0;i<n;i++)ch[i]=dv.getInt16(i*2,true)/32768;return a}
+const sentences=t=>(t.match(/[^.!?\n።]+[.!?\n።]*/g)||[]).filter(x=>x.trim());
+function chunks(t){const o=[];for(const s of sentences(t)){if(o.length&&(o[o.length-1]+s).length<(o.length===1?300:900))o[o.length-1]+=s;else o.push(s)}return o}
+async function speakNatural(t,id,end){
+  unlock();if(!actx)throw new Error("No audio");const ac=tts=new AbortController(),q=chunks(t);let next=synth(q[0],ac.signal);
+  for(let i=0;i<q.length;i++){let buf;
+    try{buf=await next}catch(e){if(id===sid&&i>0)return deviceSpeak(q.slice(i).join(" "),id,end);throw e}
+    if(id!==sid)return;
+    if(q[i+1]){next=synth(q[i+1],ac.signal);next.catch(()=>{})}
+    if(!i)set("speaking");
+    await new Promise(r=>{node=actx.createBufferSource();node.buffer=buf;node.connect(actx.destination);node.onended=r;node.start()});
+    if(id!==sid)return}
+  node=null;end()}
+function deviceSpeak(t,id,end){
+  const lang=/[\u1200-\u137f]/.test(t)?"am-ET":S.lang==="am-ET"?"en-US":S.lang;set("speaking");
+  if(N){N.setRate?.(+S.rate);N.speak(t,lang,String(id));return}
+  if(!window.speechSynthesis)return end();
+  const q=sentences(t),v=speechSynthesis.getVoices().find(v=>"d:"+v.voiceURI===S.vid&&v.lang.slice(0,2)===lang.slice(0,2));
+  const next=()=>{if(id!==sid)return;const s=q.shift();if(!s)return end();const u=new SpeechSynthesisUtterance(s);u.lang=lang;if(v)u.voice=v;u.rate=+S.rate;
     u.onend=next;u.onerror=()=>{if(id===sid)set("idle")};window._u=u;speechSynthesis.speak(u)};next()}
-$("mic").onclick=()=>{if(!N&&window.speechSynthesis&&!window._ok){window._ok=1;speechSynthesis.speak(new SpeechSynthesisUtterance(" "))}
+function speak(t,end=done){
+  t=t.replace(/```[\s\S]*?```/g," The code is on screen. ").replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").replace(/https?:\S+/g,"").replace(/[*_`#]/g,"").slice(0,3500);
+  const id=++sid;vnote="";if(!sentences(t).length)return end();
+  if(S.key&&S.vid.startsWith("g:")){set("speaking","Preparing voice. Tap to stop");
+    speakNatural(t,id,end).catch(e=>{if(id!==sid)return;vnote=e.code===429?"The natural voice has no quota left on this key, so this is the device voice.":"The natural voice is not available, so this is the device voice. "+(e.message||"");$("samplemsg").textContent=vnote;deviceSpeak(t,id,end)});return}
+  if(S.vid.startsWith("g:"))$("samplemsg").textContent="Add a Gemini key to use natural voices. This is the device voice.";
+  deviceSpeak(t,id,end)}
+function fillVoices(){
+  const o=(v,l)=>`<option value="${esc(v)}">${esc(l)}</option>`;let x="";
+  for(const g in NAT)x+=`<optgroup label="Natural, ${g.toLowerCase()}">${NAT[g].map(n=>o("g:"+n.split(",")[0],n)).join("")}</optgroup>`;
+  const two=(S.lang==="am-ET"?"am":"en"),dv=N?[]:(window.speechSynthesis?.getVoices()||[]).filter(v=>v.lang.slice(0,2)===two);
+  x+=`<optgroup label="On this device">${o("d:",N?"Phone voice":"Default voice")}${dv.map(v=>o("d:"+v.voiceURI,v.name+" ("+v.lang+")")).join("")}</optgroup>`;
+  $("s-vid").innerHTML=x;$("s-vid").value=S.vid;if($("s-vid").selectedIndex<0)$("s-vid").value="d:"}
+if(window.speechSynthesis)speechSynthesis.onvoiceschanged=()=>{if($("dlg").open)fillVoices()};
+$("sample").onclick=()=>{keep();halt();unlock();$("samplemsg").textContent="";speak(S.lang==="am-ET"?"ሰላም! እኔ ኖቫ ነኝ። ዛሬ ምን ልርዳህ?":`Hello${S.name?" "+S.name:""}! I'm Nova. This is how I sound.`,()=>set("idle"))};
+$("mic").onclick=()=>{unlock();if(!N&&window.speechSynthesis&&!window._ok){window._ok=1;speechSynthesis.speak(new SpeechSynthesisUtterance(" "))}
   state==="idle"?listen():halt()};
-$("f").onsubmit=e=>{e.preventDefault();const v=$("q").value;$("q").value="";$("q").blur();ask(v)};
+$("f").onsubmit=e=>{e.preventDefault();unlock();const v=$("q").value;$("q").value="";$("q").blur();ask(v)};
 
 /* ---------- settings ---------- */
 const fillModels=()=>{if(!models.includes(S.model))models.unshift(S.model);$("s-model").innerHTML=models.map(m=>`<option>${esc(m)}</option>`).join("");$("s-model").value=S.model};
 function drawMem(){$("mems").innerHTML=mem.length?mem.map((m,i)=>`<div class="row mem"><span>${esc(m)}</span><button class="txt" data-i="${i}">Forget</button></div>`).join(""):"<p>Nothing yet. Say “remember that” and a fact.</p>";
   $("mems").querySelectorAll("button").forEach(b=>b.onclick=()=>{mem.splice(+b.dataset.i,1);save("mem",mem);drawMem()})}
-function openSet(){halt();for(const k of["key","name","city","lang"])$("s-"+k).value=S[k];$("s-voice").checked=S.voice;$("s-hands").checked=S.hands;$("checkmsg").textContent="";fillModels();drawMem();$("dlg").showModal()}
-function keep(){for(const k of["key","name","city","lang","model"])S[k]=$("s-"+k).value.trim();S.voice=$("s-voice").checked;S.hands=$("s-hands").checked;save("set",S)}
-$("open").onclick=openSet;$("close").onclick=()=>$("dlg").close();$("dlg").onclose=()=>{keep();render()};$("dlg").onchange=keep;
+function openSet(){halt();for(const k of["key","name","city","lang","rate"])$("s-"+k).value=S[k];fillVoices();$("samplemsg").textContent="";$("s-voice").checked=S.voice;$("s-hands").checked=S.hands;$("checkmsg").textContent="";fillModels();drawMem();$("dlg").showModal()}
+function keep(){for(const k of["key","name","city","lang","model","vid","rate"])S[k]=$("s-"+k).value.trim();S.voice=$("s-voice").checked;S.hands=$("s-hands").checked;save("set",S)}
+$("open").onclick=openSet;$("close").onclick=()=>$("dlg").close();$("dlg").onclose=()=>{halt();keep();render()};$("dlg").onchange=e=>{keep();if(e.target.id==="s-lang")fillVoices()};
 $("check").onclick=async()=>{keep();const o=$("checkmsg");if(!S.key){o.textContent="Paste a key first.";return}o.textContent="Checking…";
   try{const j=await getJSON(API+"models?pageSize=1000",{headers:{"x-goog-api-key":S.key}});
     const l=(j.models||[]).filter(m=>m.supportedGenerationMethods?.includes("generateContent")).map(m=>m.name.replace("models/","")).filter(m=>/^gemini/.test(m)&&!/image|tts|live|audio|embedding|transcribe|computer|robotics/.test(m));
